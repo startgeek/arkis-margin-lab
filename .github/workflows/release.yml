@@ -96,16 +96,42 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
+          cosign version
+
+          echo "Signing image: $IMAGE@$DIGEST"
+
           cosign sign --yes "$IMAGE@$DIGEST"
+
+      - name: Inspect published signature
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          echo "Inspecting image: $IMAGE@$DIGEST"
+
+          cosign tree "$IMAGE@$DIGEST"
 
       - name: Verify workflow signature
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          cosign verify \
-            --certificate-identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/heads/main" \
-            --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
-            "$IMAGE@$DIGEST"
+          for attempt in 1 2 3 4 5; do
+            echo "Verification attempt: $attempt"
+
+            if cosign verify \
+              --certificate-identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/heads/main" \
+              --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
+              "$IMAGE@$DIGEST"; then
+              echo "Signature successfully verified"
+              exit 0
+            fi
+
+            if [ "$attempt" -lt 5 ]; then
+              sleep 10
+            fi
+          done
+
+          echo "Signature verification failed"
+          exit 1
 
       - name: Release summary
         env:
