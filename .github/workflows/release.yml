@@ -71,21 +71,88 @@ jobs:
         with:
           image-ref: ${{ steps.platforms.outputs.amd64 }}
           scanners: vuln
-          format: table
-          severity: HIGH,CRITICAL
+          format: json
+          output: vulnerabilities-amd64.json
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
           ignore-unfixed: false
-          exit-code: '1'
+          exit-code: '0'
 
       - name: Scan ARM64 image
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ steps.platforms.outputs.arm64 }}
           scanners: vuln
-          format: table
-          severity: HIGH,CRITICAL
+          format: json
+          output: vulnerabilities-arm64.json
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
           ignore-unfixed: false
-          exit-code: '1'
+          exit-code: '0'
           skip-setup-trivy: true
+
+
+      - name: Generate vulnerability assessment
+        env:
+          AMD64_IMAGE: ${{ steps.platforms.outputs.amd64 }}
+          ARM64_IMAGE: ${{ steps.platforms.outputs.arm64 }}
+        run: |
+          set -euo pipefail
+
+          for ARCH in amd64 arm64; do
+            jq -e '
+              (.Results | type == "array") and
+              any(.Results[]; .Class == "os-pkgs")
+            ' "vulnerabilities-$ARCH.json" > /dev/null
+          done
+
+          jq -n \
+            --slurpfile amd vulnerabilities-amd64.json \
+            --slurpfile arm vulnerabilities-arm64.json \
+            --arg amdImage "$AMD64_IMAGE" \
+            --arg armImage "$ARM64_IMAGE" \
+            --arg scannedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '
+            def summary($report; $image):
+              [$report.Results[]?.Vulnerabilities[]?] as $v |
+              {
+                image: $image,
+                total: ($v | length),
+                low: ($v | map(select(.Severity == "LOW")) | length),
+                medium: ($v | map(select(.Severity == "MEDIUM")) | length),
+                high: ($v | map(select(.Severity == "HIGH")) | length),
+                critical: ($v | map(select(.Severity == "CRITICAL")) | length)
+              };
+
+            {
+              scanner: "trivy",
+              scannedAt: $scannedAt,
+              platforms: {
+                amd64: summary($amd[0]; $amdImage),
+                arm64: summary($arm[0]; $armImage)
+              }
+            }
+            ' > vulnerability-assessment.json
+
+          cat vulnerability-assessment.json
+
+      - name: Archive security reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: vulnerability-reports
+          path: |
+            vulnerabilities-amd64.json
+            vulnerabilities-arm64.json
+            vulnerability-assessment.json
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Enforce vulnerability security gate
+        run: |
+          jq -e '
+            .platforms.amd64.high == 0 and
+            .platforms.amd64.critical == 0 and
+            .platforms.arm64.high == 0 and
+            .platforms.arm64.critical == 0
+          ' vulnerability-assessment.json
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@v4.1.4
@@ -131,6 +198,38 @@ jobs:
           done
 
           echo "Signature verification failed"
+          exit 1
+
+
+      - name: Publish vulnerability attestation
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign attest --yes \
+            --predicate vulnerability-assessment.json \
+            --type "https://arkislab.example/attestations/vulnerability-scan/v1" \
+            "$IMAGE@$DIGEST"
+
+      - name: Verify vulnerability attestation
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            echo "Attestation verification attempt: $attempt"
+
+            if cosign verify-attestation \
+              --certificate-identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/heads/main" \
+              --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
+              --type "https://arkislab.example/attestations/vulnerability-scan/v1" \
+              "$IMAGE@$DIGEST"; then
+              exit 0
+            fi
+
+            if [ "$attempt" -lt 5 ]; then
+              sleep 10
+            fi
+          done
+
           exit 1
 
       - name: Release summary
