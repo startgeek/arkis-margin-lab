@@ -18,6 +18,8 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
 
     steps:
       - name: Checkout source code
@@ -238,3 +240,120 @@ jobs:
         run: |
           echo "Approved image:" >> "$GITHUB_STEP_SUMMARY"
           echo "$IMAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+  promote:
+    name: Propose production deployment
+
+    needs: release
+
+    if: github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 10
+
+    permissions:
+      contents: read
+
+    env:
+      RELEASE_DIGEST: ${{ needs.release.outputs.digest }}
+
+    steps:
+      - name: Validate release digest
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$RELEASE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "Invalid release digest"
+            exit 1
+          fi
+
+          echo "Promoting $IMAGE@$RELEASE_DIGEST"
+
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: startgeek
+          repositories: arkis-infrastructure
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout infrastructure repository
+        uses: actions/checkout@v6
+        with:
+          repository: startgeek/arkis-infrastructure
+          ref: main
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: false
+          path: infrastructure
+
+      - name: Update production image digest
+        working-directory: infrastructure/kubernetes/applications/margin-engine/overlays/production
+        run: |
+          set -euo pipefail
+
+          kustomize version
+
+          kustomize edit set image \
+            "$IMAGE=$IMAGE@$RELEASE_DIGEST"
+
+          cat kustomization.yaml
+
+      - name: Validate rendered manifests
+        working-directory: infrastructure
+        run: |
+          set -euo pipefail
+
+          OVERLAY="kubernetes/applications/margin-engine/overlays/production"
+
+          kustomize build "$OVERLAY" > /tmp/production.yaml
+
+          ACTUAL_IMAGE=$(yq -r '
+            select(.kind == "Deployment" and
+                   .metadata.name == "margin-engine") |
+            .spec.template.spec.containers[] |
+            select(.name == "margin-engine") |
+            .image
+          ' /tmp/production.yaml)
+
+          test "$ACTUAL_IMAGE" = "$IMAGE@$RELEASE_DIGEST"
+
+          git diff
+
+      - name: Create production release pull request
+        id: release-pr
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          path: infrastructure
+          base: main
+          branch: release/margin-engine-${{ github.sha }}
+          delete-branch: true
+          add-paths: |
+            kubernetes/applications/margin-engine/overlays/production/kustomization.yaml
+          commit-message: "Promote margin-engine ${{ github.sha }}"
+          title: "Production release: margin-engine"
+          body: |
+            ## Automated release promotion
+
+            Source commit: ${{ github.sha }}
+
+            Approved image:
+            `${{ env.IMAGE }}@${{ env.RELEASE_DIGEST }}`
+
+            Release workflow:
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            Review the image digest and security evidence
+            before merging into production.
+
+      - name: Promotion summary
+        env:
+          PR_URL: ${{ steps.release-pr.outputs.pull-request-url }}
+        run: |
+          echo "### Production release promotion" >> "$GITHUB_STEP_SUMMARY"
+          echo "Image: $IMAGE@$RELEASE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          echo "Pull request: $PR_URL" >> "$GITHUB_STEP_SUMMARY"
