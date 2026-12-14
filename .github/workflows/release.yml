@@ -269,7 +269,7 @@ jobs:
 
             - name: Debug GitHub App configuration
               env:
-                  APP_CLIENT_ID: ${{ vars.RELEASE_APP_CLIENT_ID }}
+                  APP_CLIENT_ID: ${{ secrets.RELEASE_APP_CLIENT_ID }}
                   APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
               run: |
                   if [ -z "$APP_CLIENT_ID" ]; then
@@ -290,7 +290,7 @@ jobs:
               id: app-token
               uses: actions/create-github-app-token@v3
               with:
-                  client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+                  client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
                   private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
                   owner: startgeek
                   repositories: arkis-infrastructure
