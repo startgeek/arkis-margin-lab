@@ -1,359 +1,375 @@
-
 name: Secure Container Release
 
 on:
-  push:
-    branches:
-      - main
-  workflow_dispatch:
+    push:
+        branches:
+            - main
+    workflow_dispatch:
 
 permissions:
-  contents: read
-  id-token: write
+    contents: read
+    id-token: write
 
 env:
-  IMAGE: docker.io/arkismargin/arkis-margin-lab
+    IMAGE: docker.io/arkismargin/arkis-margin-lab
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
+    release:
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        outputs:
+            digest: ${{ steps.build.outputs.digest }}
 
-    steps:
-      - name: Checkout source code
-        uses: actions/checkout@v4
+        steps:
+            - name: Checkout source code
+              uses: actions/checkout@v4
 
-      - name: Setup QEMU
-        uses: docker/setup-qemu-action@v3
+            - name: Setup QEMU
+              uses: docker/setup-qemu-action@v3
 
-      - name: Setup Docker Buildx
-        uses: docker/setup-buildx-action@v3
+            - name: Setup Docker Buildx
+              uses: docker/setup-buildx-action@v3
 
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+            - name: Login to Docker Hub
+              uses: docker/login-action@v3
+              with:
+                  username: ${{ secrets.DOCKERHUB_USERNAME }}
+                  password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and publish candidate image
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ env.IMAGE }}:candidate-${{ github.sha }}
-          provenance: mode=max
-          sbom: true
+            - name: Build and publish candidate image
+              id: build
+              uses: docker/build-push-action@v6
+              with:
+                  context: .
+                  platforms: linux/amd64,linux/arm64
+                  push: true
+                  tags: ${{ env.IMAGE }}:candidate-${{ github.sha }}
+                  provenance: mode=max
+                  sbom: true
 
-      - name: Resolve platform digests
-        id: platforms
+            - name: Resolve platform digests
+              id: platforms
+              env:
+                  DIGEST: ${{ steps.build.outputs.digest }}
+              run: |
+                  docker buildx imagetools inspect \
+                    --raw "$IMAGE@$DIGEST" > index.json
+
+                  for ARCH in amd64 arm64; do
+                    PLATFORM_DIGEST=$(jq -er \
+                      --arg arch "$ARCH" \
+                      '.manifests[] |
+                      select(.platform.os == "linux" and
+                      .platform.architecture == $arch) |
+                      .digest' index.json)
+
+                    echo "$ARCH=$IMAGE@$PLATFORM_DIGEST" \
+                      >> "$GITHUB_OUTPUT"
+                  done
+
+            - name: Scan AMD64 image
+              uses: aquasecurity/trivy-action@v0.36.0
+              with:
+                  image-ref: ${{ steps.platforms.outputs.amd64 }}
+                  scanners: vuln
+                  format: json
+                  output: vulnerabilities-amd64.json
+                  severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+                  ignore-unfixed: false
+                  exit-code: "0"
+
+            - name: Scan ARM64 image
+              uses: aquasecurity/trivy-action@v0.36.0
+              with:
+                  image-ref: ${{ steps.platforms.outputs.arm64 }}
+                  scanners: vuln
+                  format: json
+                  output: vulnerabilities-arm64.json
+                  severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+                  ignore-unfixed: false
+                  exit-code: "0"
+                  skip-setup-trivy: true
+
+            - name: Generate vulnerability assessment
+              env:
+                  AMD64_IMAGE: ${{ steps.platforms.outputs.amd64 }}
+                  ARM64_IMAGE: ${{ steps.platforms.outputs.arm64 }}
+              run: |
+                  set -euo pipefail
+
+                  for ARCH in amd64 arm64; do
+                    jq -e '
+                      (.Results | type == "array") and
+                      any(.Results[]; .Class == "os-pkgs")
+                    ' "vulnerabilities-$ARCH.json" > /dev/null
+                  done
+
+                  jq -n \
+                    --slurpfile amd vulnerabilities-amd64.json \
+                    --slurpfile arm vulnerabilities-arm64.json \
+                    --arg amdImage "$AMD64_IMAGE" \
+                    --arg armImage "$ARM64_IMAGE" \
+                    --arg scannedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                    '
+                    def summary($report; $image):
+                      [$report.Results[]?.Vulnerabilities[]?] as $v |
+                      {
+                        image: $image,
+                        total: ($v | length),
+                        low: ($v | map(select(.Severity == "LOW")) | length),
+                        medium: ($v | map(select(.Severity == "MEDIUM")) | length),
+                        high: ($v | map(select(.Severity == "HIGH")) | length),
+                        critical: ($v | map(select(.Severity == "CRITICAL")) | length)
+                      };
+
+                    {
+                      scanner: "trivy",
+                      scannedAt: $scannedAt,
+                      platforms: {
+                        amd64: summary($amd[0]; $amdImage),
+                        arm64: summary($arm[0]; $armImage)
+                      }
+                    }
+                    ' > vulnerability-assessment.json
+
+                  cat vulnerability-assessment.json
+
+            - name: Archive security reports
+              uses: actions/upload-artifact@v4
+              with:
+                  name: vulnerability-reports
+                  path: |
+                      vulnerabilities-amd64.json
+                      vulnerabilities-arm64.json
+                      vulnerability-assessment.json
+                  retention-days: 30
+                  if-no-files-found: error
+
+            - name: Enforce vulnerability security gate
+              run: |
+                  jq -e '
+                    .platforms.amd64.high == 0 and
+                    .platforms.amd64.critical == 0 and
+                    .platforms.arm64.high == 0 and
+                    .platforms.arm64.critical == 0
+                  ' vulnerability-assessment.json
+
+            - name: Install Cosign
+              uses: sigstore/cosign-installer@v4.1.4
+              with:
+                  cosign-release: "v3.1.6"
+
+            - name: Sign approved image
+              env:
+                  DIGEST: ${{ steps.build.outputs.digest }}
+              run: |
+                  cosign version
+
+                  echo "Signing image: $IMAGE@$DIGEST"
+
+                  cosign sign --yes "$IMAGE@$DIGEST"
+
+            - name: Inspect published signature
+              env:
+                  DIGEST: ${{ steps.build.outputs.digest }}
+              run: |
+                  echo "Inspecting image: $IMAGE@$DIGEST"
+
+                  cosign tree "$IMAGE@$DIGEST"
+
+            - name: Verify workflow signature
+              env:
+                  DIGEST: ${{ steps.build.outputs.digest }}
+              run: |
+                  for attempt in 1 2 3 4 5; do
+                    echo "Verification attempt: $attempt"
+
+                    if cosign verify \
+                      --certificate-identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/heads/main" \
+                      --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
+                      "$IMAGE@$DIGEST"; then
+                      echo "Signature successfully verified"
+                      exit 0
+                    fi
+
+                    if [ "$attempt" -lt 5 ]; then
+                      sleep 10
+                    fi
+                  done
+
+                  echo "Signature verification failed"
+                  exit 1
+
+            - name: Publish vulnerability attestation
+              env:
+                  DIGEST: ${{ steps.build.outputs.digest }}
+              run: |
+                  cosign attest --yes \
+                    --predicate vulnerability-assessment.json \
+                    --type "https://arkislab.example/attestations/vulnerability-scan/v1" \
+                    "$IMAGE@$DIGEST"
+
+            - name: Verify vulnerability attestation
+              env:
+                  DIGEST: ${{ steps.build.outputs.digest }}
+              run: |
+                  for attempt in 1 2 3 4 5; do
+                    echo "Attestation verification attempt: $attempt"
+
+                    if cosign verify-attestation \
+                      --certificate-identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/heads/main" \
+                      --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
+                      --type "https://arkislab.example/attestations/vulnerability-scan/v1" \
+                      "$IMAGE@$DIGEST"; then
+                      exit 0
+                    fi
+
+                    if [ "$attempt" -lt 5 ]; then
+                      sleep 10
+                    fi
+                  done
+
+                  exit 1
+
+            - name: Release summary
+              env:
+                  DIGEST: ${{ steps.build.outputs.digest }}
+              run: |
+                  echo "Approved image:" >> "$GITHUB_STEP_SUMMARY"
+                  echo "$IMAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+    promote:
+        name: Propose production deployment
+
+        needs: release
+
+        if: github.ref == 'refs/heads/main'
+
+        runs-on: ubuntu-24.04
+
+        timeout-minutes: 10
+
+        permissions:
+            contents: read
+
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          docker buildx imagetools inspect \
-            --raw "$IMAGE@$DIGEST" > index.json
+            RELEASE_DIGEST: ${{ needs.release.outputs.digest }}
 
-          for ARCH in amd64 arm64; do
-            PLATFORM_DIGEST=$(jq -er \
-              --arg arch "$ARCH" \
-              '.manifests[] |
-              select(.platform.os == "linux" and
-              .platform.architecture == $arch) |
-              .digest' index.json)
+        steps:
+            - name: Validate release digest
+              run: |
+                  set -euo pipefail
 
-            echo "$ARCH=$IMAGE@$PLATFORM_DIGEST" \
-              >> "$GITHUB_OUTPUT"
-          done
+                  if [[ ! "$RELEASE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+                    echo "Invalid release digest"
+                    exit 1
+                  fi
 
-      - name: Scan AMD64 image
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ steps.platforms.outputs.amd64 }}
-          scanners: vuln
-          format: json
-          output: vulnerabilities-amd64.json
-          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
-          ignore-unfixed: false
-          exit-code: '0'
+                  echo "Promoting $IMAGE@$RELEASE_DIGEST"
 
-      - name: Scan ARM64 image
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ steps.platforms.outputs.arm64 }}
-          scanners: vuln
-          format: json
-          output: vulnerabilities-arm64.json
-          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
-          ignore-unfixed: false
-          exit-code: '0'
-          skip-setup-trivy: true
+            - name: Debug GitHub App configuration
+              env:
+                  APP_CLIENT_ID: ${{ vars.RELEASE_APP_CLIENT_ID }}
+                  APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+              run: |
+                  if [ -z "$APP_CLIENT_ID" ]; then
+                    echo "ERROR: Client ID is missing"
+                    exit 1
+                  fi
 
+                  echo "Client ID is available"
 
-      - name: Generate vulnerability assessment
-        env:
-          AMD64_IMAGE: ${{ steps.platforms.outputs.amd64 }}
-          ARM64_IMAGE: ${{ steps.platforms.outputs.arm64 }}
-        run: |
-          set -euo pipefail
+                  if [ -z "$APP_PRIVATE_KEY" ]; then
+                    echo "ERROR: Private key is missing"
+                    exit 1
+                  fi
 
-          for ARCH in amd64 arm64; do
-            jq -e '
-              (.Results | type == "array") and
-              any(.Results[]; .Class == "os-pkgs")
-            ' "vulnerabilities-$ARCH.json" > /dev/null
-          done
+                  echo "Private key is available"
 
-          jq -n \
-            --slurpfile amd vulnerabilities-amd64.json \
-            --slurpfile arm vulnerabilities-arm64.json \
-            --arg amdImage "$AMD64_IMAGE" \
-            --arg armImage "$ARM64_IMAGE" \
-            --arg scannedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            '
-            def summary($report; $image):
-              [$report.Results[]?.Vulnerabilities[]?] as $v |
-              {
-                image: $image,
-                total: ($v | length),
-                low: ($v | map(select(.Severity == "LOW")) | length),
-                medium: ($v | map(select(.Severity == "MEDIUM")) | length),
-                high: ($v | map(select(.Severity == "HIGH")) | length),
-                critical: ($v | map(select(.Severity == "CRITICAL")) | length)
-              };
+            - name: Generate GitHub App token
+              id: app-token
+              uses: actions/create-github-app-token@v3
+              with:
+                  client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+                  private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+                  owner: startgeek
+                  repositories: arkis-infrastructure
+                  permission-contents: write
+                  permission-pull-requests: write
 
-            {
-              scanner: "trivy",
-              scannedAt: $scannedAt,
-              platforms: {
-                amd64: summary($amd[0]; $amdImage),
-                arm64: summary($arm[0]; $armImage)
-              }
-            }
-            ' > vulnerability-assessment.json
+            - name: Checkout infrastructure repository
+              uses: actions/checkout@v6
+              with:
+                  repository: startgeek/arkis-infrastructure
+                  ref: main
+                  token: ${{ steps.app-token.outputs.token }}
+                  persist-credentials: false
+                  path: infrastructure
 
-          cat vulnerability-assessment.json
+            - name: Update production image digest
+              working-directory: infrastructure/kubernetes/applications/margin-engine/overlays/production
+              run: |
+                  set -euo pipefail
 
-      - name: Archive security reports
-        uses: actions/upload-artifact@v4
-        with:
-          name: vulnerability-reports
-          path: |
-            vulnerabilities-amd64.json
-            vulnerabilities-arm64.json
-            vulnerability-assessment.json
-          retention-days: 30
-          if-no-files-found: error
+                  kustomize version
 
-      - name: Enforce vulnerability security gate
-        run: |
-          jq -e '
-            .platforms.amd64.high == 0 and
-            .platforms.amd64.critical == 0 and
-            .platforms.arm64.high == 0 and
-            .platforms.arm64.critical == 0
-          ' vulnerability-assessment.json
+                  kustomize edit set image \
+                    "$IMAGE=$IMAGE@$RELEASE_DIGEST"
 
-      - name: Install Cosign
-        uses: sigstore/cosign-installer@v4.1.4
-        with:
-          cosign-release: 'v3.1.6'
+                  cat kustomization.yaml
 
-      - name: Sign approved image
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          cosign version
+            - name: Validate rendered manifests
+              working-directory: infrastructure
+              run: |
+                  set -euo pipefail
 
-          echo "Signing image: $IMAGE@$DIGEST"
+                  OVERLAY="kubernetes/applications/margin-engine/overlays/production"
 
-          cosign sign --yes "$IMAGE@$DIGEST"
+                  kustomize build "$OVERLAY" > /tmp/production.yaml
 
-      - name: Inspect published signature
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          echo "Inspecting image: $IMAGE@$DIGEST"
+                  ACTUAL_IMAGE=$(yq -r '
+                    select(.kind == "Deployment" and
+                           .metadata.name == "margin-engine") |
+                    .spec.template.spec.containers[] |
+                    select(.name == "margin-engine") |
+                    .image
+                  ' /tmp/production.yaml)
 
-          cosign tree "$IMAGE@$DIGEST"
+                  test "$ACTUAL_IMAGE" = "$IMAGE@$RELEASE_DIGEST"
 
-      - name: Verify workflow signature
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          for attempt in 1 2 3 4 5; do
-            echo "Verification attempt: $attempt"
+                  git diff
 
-            if cosign verify \
-              --certificate-identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/heads/main" \
-              --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
-              "$IMAGE@$DIGEST"; then
-              echo "Signature successfully verified"
-              exit 0
-            fi
+            - name: Create production release pull request
+              id: release-pr
+              uses: peter-evans/create-pull-request@v8
+              with:
+                  token: ${{ steps.app-token.outputs.token }}
+                  path: infrastructure
+                  base: main
+                  branch: release/margin-engine-${{ github.sha }}
+                  delete-branch: true
+                  add-paths: |
+                      kubernetes/applications/margin-engine/overlays/production/kustomization.yaml
+                  commit-message: "Promote margin-engine ${{ github.sha }}"
+                  title: "Production release: margin-engine"
+                  body: |
+                      ## Automated release promotion
 
-            if [ "$attempt" -lt 5 ]; then
-              sleep 10
-            fi
-          done
+                      Source commit: ${{ github.sha }}
 
-          echo "Signature verification failed"
-          exit 1
+                      Approved image:
+                      `${{ env.IMAGE }}@${{ env.RELEASE_DIGEST }}`
 
+                      Release workflow:
+                      ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
-      - name: Publish vulnerability attestation
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          cosign attest --yes \
-            --predicate vulnerability-assessment.json \
-            --type "https://arkislab.example/attestations/vulnerability-scan/v1" \
-            "$IMAGE@$DIGEST"
+                      Review the image digest and security evidence
+                      before merging into production.
 
-      - name: Verify vulnerability attestation
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          for attempt in 1 2 3 4 5; do
-            echo "Attestation verification attempt: $attempt"
-
-            if cosign verify-attestation \
-              --certificate-identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/heads/main" \
-              --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
-              --type "https://arkislab.example/attestations/vulnerability-scan/v1" \
-              "$IMAGE@$DIGEST"; then
-              exit 0
-            fi
-
-            if [ "$attempt" -lt 5 ]; then
-              sleep 10
-            fi
-          done
-
-          exit 1
-
-      - name: Release summary
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          echo "Approved image:" >> "$GITHUB_STEP_SUMMARY"
-          echo "$IMAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
-
-  promote:
-    name: Propose production deployment
-
-    needs: release
-
-    if: github.ref == 'refs/heads/main'
-
-    runs-on: ubuntu-24.04
-
-    timeout-minutes: 10
-
-    permissions:
-      contents: read
-
-    env:
-      RELEASE_DIGEST: ${{ needs.release.outputs.digest }}
-
-    steps:
-      - name: Validate release digest
-        run: |
-          set -euo pipefail
-
-          if [[ ! "$RELEASE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
-            echo "Invalid release digest"
-            exit 1
-          fi
-
-          echo "Promoting $IMAGE@$RELEASE_DIGEST"
-
-      - name: Generate GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: startgeek
-          repositories: arkis-infrastructure
-          permission-contents: write
-          permission-pull-requests: write
-
-      - name: Checkout infrastructure repository
-        uses: actions/checkout@v6
-        with:
-          repository: startgeek/arkis-infrastructure
-          ref: main
-          token: ${{ steps.app-token.outputs.token }}
-          persist-credentials: false
-          path: infrastructure
-
-      - name: Update production image digest
-        working-directory: infrastructure/kubernetes/applications/margin-engine/overlays/production
-        run: |
-          set -euo pipefail
-
-          kustomize version
-
-          kustomize edit set image \
-            "$IMAGE=$IMAGE@$RELEASE_DIGEST"
-
-          cat kustomization.yaml
-
-      - name: Validate rendered manifests
-        working-directory: infrastructure
-        run: |
-          set -euo pipefail
-
-          OVERLAY="kubernetes/applications/margin-engine/overlays/production"
-
-          kustomize build "$OVERLAY" > /tmp/production.yaml
-
-          ACTUAL_IMAGE=$(yq -r '
-            select(.kind == "Deployment" and
-                   .metadata.name == "margin-engine") |
-            .spec.template.spec.containers[] |
-            select(.name == "margin-engine") |
-            .image
-          ' /tmp/production.yaml)
-
-          test "$ACTUAL_IMAGE" = "$IMAGE@$RELEASE_DIGEST"
-
-          git diff
-
-      - name: Create production release pull request
-        id: release-pr
-        uses: peter-evans/create-pull-request@v8
-        with:
-          token: ${{ steps.app-token.outputs.token }}
-          path: infrastructure
-          base: main
-          branch: release/margin-engine-${{ github.sha }}
-          delete-branch: true
-          add-paths: |
-            kubernetes/applications/margin-engine/overlays/production/kustomization.yaml
-          commit-message: "Promote margin-engine ${{ github.sha }}"
-          title: "Production release: margin-engine"
-          body: |
-            ## Automated release promotion
-
-            Source commit: ${{ github.sha }}
-
-            Approved image:
-            `${{ env.IMAGE }}@${{ env.RELEASE_DIGEST }}`
-
-            Release workflow:
-            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-
-            Review the image digest and security evidence
-            before merging into production.
-
-      - name: Promotion summary
-        env:
-          PR_URL: ${{ steps.release-pr.outputs.pull-request-url }}
-        run: |
-          echo "### Production release promotion" >> "$GITHUB_STEP_SUMMARY"
-          echo "Image: $IMAGE@$RELEASE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
-          echo "Pull request: $PR_URL" >> "$GITHUB_STEP_SUMMARY"
+            - name: Promotion summary
+              env:
+                  PR_URL: ${{ steps.release-pr.outputs.pull-request-url }}
+              run: |
+                  echo "### Production release promotion" >> "$GITHUB_STEP_SUMMARY"
+                  echo "Image: $IMAGE@$RELEASE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+                  echo "Pull request: $PR_URL" >> "$GITHUB_STEP_SUMMARY"
